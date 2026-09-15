@@ -1419,17 +1419,6 @@ async function doGenerateSummary(dateStr, silent = false) {
   const moodPairs = Object.entries(emojiCount).sort((a,b) => b[1]-a[1]);
   const dominantMood = moodPairs.length ? moodPairs[0][0] : null;
 
-  const timeSlots = { morning:[], noon:[], afternoon:[], evening:[], night:[] };
-  entries.forEach(e => {
-    const h = parseInt(e.time.split(':')[0]);
-    if (h<8) timeSlots.night.push(e);
-    else if (h<12) timeSlots.morning.push(e);
-    else if (h<14) timeSlots.noon.push(e);
-    else if (h<18) timeSlots.afternoon.push(e);
-    else if (h<22) timeSlots.evening.push(e);
-    else timeSlots.night.push(e);
-  });
-
   // 格式化日期显示
   const d = new Date(dateStr + 'T00:00:00');
   const weekdays = ['日','一','二','三','四','五','六'];
@@ -1450,18 +1439,37 @@ async function doGenerateSummary(dateStr, silent = false) {
     summary += `${statsLine}\n\n`;
   }
 
-  const slotLabels = {morning:'🌅 清晨',noon:'☀️ 中午',afternoon:'🌤️ 下午',evening:'🌆 傍晚',night:'🌙 夜晚'};
-  for (const [slot, slotEntries] of Object.entries(timeSlots)) {
-    if (slotEntries.length === 0) continue;
-    summary += `${slotLabels[slot]}：\n`;
-    slotEntries.forEach(e => {
-      let line = `  · ${e.time} `;
-      if (e.text) line += `"${e.text.length>60?e.text.substring(0,60)+'...':e.text}"`;
-      if (e.images&&e.images.length) line += ` [${e.images.length}张图片]`;
-      if (e.audio) line += ' [语音]';
-      summary += line + '\n';
-    });
-    summary += '\n';
+  // 把当日记录汇总成整体的几段话（不再按清晨/中午/下午/傍晚/夜晚分组）
+  const textEntries = entries.filter(e => e.text && e.text.trim());
+  const CHUNK = 3; // 每段汇总约 3 条记录
+
+  if (textEntries.length) {
+    for (let i = 0; i < textEntries.length; i += CHUNK) {
+      const group = textEntries.slice(i, i + CHUNK);
+      const sentences = group.map(e => {
+        let t = e.text.trim().replace(/\s+/g, ' ');
+        if (t.length > 80) t = t.substring(0, 80) + '…';
+        // 去掉句末已有标点，统一由下面补句号，避免出现"。。"或"…。"
+        return t.replace(/[。！？!?；;，,、\s]+$/, '');
+      });
+      let para = sentences.join('。') + '。';
+      const imgs = group.reduce((n, e) => n + ((e.images && e.images.length) || 0), 0);
+      const audios = group.reduce((n, e) => n + (e.audio ? 1 : 0), 0);
+      let extra = '';
+      if (imgs) extra += `（配了 ${imgs} 张图片）`;
+      if (audios) extra += `（还有 ${audios} 条语音）`;
+      summary += para + extra + '\n\n';
+    }
+  } else {
+    // 当天只有图片/语音、没有任何文字时的兜底描述
+    const imgs = entries.reduce((n, e) => n + ((e.images && e.images.length) || 0), 0);
+    const audios = entries.reduce((n, e) => n + (e.audio ? 1 : 0), 0);
+    const parts = [];
+    if (imgs) parts.push(`${imgs} 张图片`);
+    if (audios) parts.push(`${audios} 条语音`);
+    if (parts.length) {
+      summary += `这一天没有留下文字，但用 ${parts.join('、')} 记下了生活的片段。\n\n`;
+    }
   }
 
   if (entries.length <= 2) summary += '虽然不多，但每一天都值得被记录。明天继续加油！';
