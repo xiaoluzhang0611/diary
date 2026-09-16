@@ -1439,38 +1439,42 @@ async function doGenerateSummary(dateStr, silent = false) {
     summary += `${statsLine}\n\n`;
   }
 
-  // 把当日记录汇总成整体的几段话（不再按清晨/中午/下午/傍晚/夜晚分组）
-  const textEntries = entries.filter(e => e.text && e.text.trim());
-  const CHUNK = 3; // 每段汇总约 3 条记录
+  // 分段规则（每条 entry 单独一段，保留内部换行；"今日着装："句抽出来单独成段）：
+  //  1) 每条 entry 作为单独一段，保留原文内部换行
+  //  2) 文中"今日着装："开头的那一句要抽出来单独成段（多条则分别成段）
+  //  3) 纯图片/语音记录作为简短的一段
+  const outfitRegex = /今日着装[：:][^。！？!?\n]*[。！？!?]?/g;
 
-  if (textEntries.length) {
-    for (let i = 0; i < textEntries.length; i += CHUNK) {
-      const group = textEntries.slice(i, i + CHUNK);
-      const sentences = group.map(e => {
-        let t = e.text.trim().replace(/\s+/g, ' ');
-        if (t.length > 80) t = t.substring(0, 80) + '…';
-        // 去掉句末已有标点，统一由下面补句号，避免出现"。。"或"…。"
-        return t.replace(/[。！？!?；;，,、\s]+$/, '');
-      });
-      let para = sentences.join('。') + '。';
-      const imgs = group.reduce((n, e) => n + ((e.images && e.images.length) || 0), 0);
-      const audios = group.reduce((n, e) => n + (e.audio ? 1 : 0), 0);
-      let extra = '';
-      if (imgs) extra += `（配了 ${imgs} 张图片）`;
-      if (audios) extra += `（还有 ${audios} 条语音）`;
-      summary += para + extra + '\n\n';
+  entries.forEach(e => {
+    const imgs = (e.images && e.images.length) || 0;
+    const audio = e.audio ? 1 : 0;
+    let mediaTag = '';
+    if (imgs) mediaTag += `（配了 ${imgs} 张图片）`;
+    if (audio) mediaTag += (mediaTag ? ' ' : '') + `（还有 ${audio} 条语音）`;
+
+    if (e.text && e.text.trim()) {
+      const text = e.text.trim();
+      const outfits = text.match(outfitRegex) || [];
+      if (outfits.length) {
+        // 把"今日着装："句子从主体中抽出，媒体的标签留在主体段末
+        let main = text.replace(outfitRegex, '').trim();
+        main = main.replace(/\n{3,}/g, '\n\n').trim();
+        if (main) summary += main + (mediaTag ? '\n' + mediaTag : '') + '\n\n';
+        outfits.forEach(o => { summary += o.trim() + '\n\n'; });
+      } else {
+        summary += text + (mediaTag ? '\n' + mediaTag : '') + '\n\n';
+      }
+      return;
     }
-  } else {
-    // 当天只有图片/语音、没有任何文字时的兜底描述
-    const imgs = entries.reduce((n, e) => n + ((e.images && e.images.length) || 0), 0);
-    const audios = entries.reduce((n, e) => n + (e.audio ? 1 : 0), 0);
-    const parts = [];
-    if (imgs) parts.push(`${imgs} 张图片`);
-    if (audios) parts.push(`${audios} 条语音`);
-    if (parts.length) {
-      summary += `这一天没有留下文字，但用 ${parts.join('、')} 记下了生活的片段。\n\n`;
+
+    // 纯图片/语音记录
+    if (imgs || audio) {
+      const parts = [];
+      if (imgs) parts.push(`${imgs} 张图片`);
+      if (audio) parts.push(`${audio} 条语音`);
+      summary += `（${parts.join('、')}）\n\n`;
     }
-  }
+  });
 
   if (entries.length <= 2) summary += '虽然不多，但每一天都值得被记录。明天继续加油！';
   else if (entries.length <= 5) summary += '平凡而充实的一天，好好休息，明天会更好。';
