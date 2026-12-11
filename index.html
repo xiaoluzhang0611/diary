@@ -316,13 +316,37 @@ body{
   <div class="auth-card">
     <div class="auth-title">📖</div>
     <h2 id="authTitle">设置访问密码</h2>
-    <p class="subtitle" id="authSubtitle">首次使用，请设置一个密码保护你的日记</p>
-    <input type="password" class="auth-input" id="pwdInput" placeholder="请输入密码" autocomplete="new-password">
-    <input type="password" class="auth-input" id="pwdConfirmInput" placeholder="确认密码" autocomplete="new-password" style="display:none">
-    <button class="auth-btn" id="authBtn">设置密码</button>
+    <p class="subtitle" id="authSubtitle">首次使用，请设置密码并保存恢复密钥</p>
+
+    <div id="authNormal">
+      <input type="password" class="auth-input" id="pwdInput" placeholder="请输入密码" autocomplete="new-password">
+      <input type="password" class="auth-input" id="pwdConfirmInput" placeholder="确认密码" autocomplete="new-password" style="display:none">
+      <button class="auth-btn" id="authBtn">设置密码</button>
+      <div style="margin-top:10px;text-align:center">
+        <button type="button" id="useRecoveryBtn" style="background:none;border:none;color:var(--primary,#07c160);font-size:13px;cursor:pointer;padding:6px">忘记密码？用恢复密钥解锁</button>
+      </div>
+    </div>
+
+    <div id="authRecovery" style="display:none">
+      <textarea class="auth-input" id="recoveryInput" placeholder="粘贴恢复密钥" style="height:78px;resize:none;padding-top:10px"></textarea>
+      <button class="auth-btn" id="recoveryBtn">用恢复密钥解锁</button>
+      <div style="margin-top:10px;text-align:center">
+        <button type="button" id="backToPwdBtn" style="background:none;border:none;color:var(--primary,#07c160);font-size:13px;cursor:pointer;padding:6px">返回密码解锁</button>
+      </div>
+    </div>
+
+    <div id="recoverySetup" style="display:none">
+      <div style="font-size:13px;color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:10px;margin-bottom:10px;text-align:left;line-height:1.6">
+        请立刻保存下面的恢复密钥。忘记密码时，它是唯一能重新打开日记的方式。
+      </div>
+      <textarea class="auth-input" id="recoveryKeyText" readonly style="height:86px;resize:none;font-family:monospace;font-size:12px;padding-top:10px"></textarea>
+      <button class="auth-btn" id="copyRecoveryBtn" style="background:#6b7280">复制恢复密钥</button>
+      <button class="auth-btn" id="confirmRecoveryBtn">我已保存，开始加密并进入</button>
+    </div>
+
     <div class="auth-error" id="authError"></div>
     <div class="auth-info">
-      <span class="lock">🔒</span> 密码经过加密存储，只有你能解锁
+      <span class="lock">🔒</span> 日记内容端到端加密，日期与时间也不会明文保存
     </div>
   </div>
 </div>
@@ -436,171 +460,479 @@ async function sbPatch(table, query, body) {
   return r.json();
 }
 
-// ==================== 密码加密（SHA-256） ====================
-async function sha256(message) {
-  const msgBuffer = new TextEncoder().encode(message);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', msgBuffer);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+// ==================== 端到端加密核心 ====================
+const E2EE_VERSION = 1;
+const PBKDF2_ITERATIONS = 250000;
+const ENC_PREFIX = 'E2EE1:';
+const ENC_CREATED_AT = '1970-01-01T00:00:00Z';
+const SESSION_KEY_KEY = 'diary_session_key_v1';
+const E2EE_CONFIG_KEY = 'e2ee_config';
+
+let dataKey = null;
+let hasE2eeConfig = false;
+let authMode = 'password';
+let pendingRecoverySetup = null;
+let recoveryTextForSetup = '';
+
+function bytesToBase64(bytes) {
+  const arr = new Uint8Array(bytes);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < arr.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, arr.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
-// ==================== 认证逻辑 ====================
-let isFirstTimeSetup = true;
+function base64ToBytes(str) {
+  const binary = atob(str);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
 
-// 根据是否已设置密码渲染界面
-function applyAuthState(hasPwd) {
-  isFirstTimeSetup = !hasPwd;
-  if (hasPwd) {
+function bytesToBase64Url(bytes) {
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(str) {
+  let s = String(str || '').trim().replace(/\s+/g, '');
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  return base64ToBytes(s);
+}
+
+function concatBytes(...arrays) {
+  const total = arrays.reduce((sum, a) => sum + a.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  arrays.forEach(a => { out.set(a, offset); offset += a.length; });
+  return out;
+}
+
+async function importAesKey(raw, extractable = true) {
+  return await crypto.subtle.importKey(
+    'raw',
+    new Uint8Array(raw),
+    { name: 'AES-GCM' },
+    extractable,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function derivePasswordKey(password, saltB64) {
+  const material = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  return await crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: base64ToBytes(saltB64), iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function generateRecoveryKey() {
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  return { text: bytesToBase64Url(raw), raw };
+}
+
+async function importRecoveryKey(text) {
+  const raw = base64UrlToBytes(text);
+  if (raw.length !== 32) throw new Error('恢复密钥格式不正确');
+  return await importAesKey(raw, false);
+}
+
+async function encryptBytes(key, bytes) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes));
+  return ENC_PREFIX + bytesToBase64(concatBytes(iv, encrypted));
+}
+
+async function decryptBytes(key, payload) {
+  if (typeof payload !== 'string' || !payload.startsWith(ENC_PREFIX)) {
+    throw new Error('数据不是加密格式');
+  }
+  const combined = base64ToBytes(payload.slice(ENC_PREFIX.length));
+  if (combined.length <= 12) throw new Error('加密数据不完整');
+  const iv = combined.slice(0, 12);
+  const encrypted = combined.slice(12);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, encrypted));
+}
+
+async function encryptObject(key, obj) {
+  return await encryptBytes(key, new TextEncoder().encode(JSON.stringify(obj)));
+}
+
+async function decryptObject(key, payload) {
+  const plain = await decryptBytes(key, payload);
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+async function wrapKey(keyToWrap, wrappingKey) {
+  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', keyToWrap));
+  return await encryptBytes(wrappingKey, raw);
+}
+
+async function unwrapKey(payload, wrappingKey) {
+  const raw = await decryptBytes(wrappingKey, payload);
+  return await importAesKey(raw, true);
+}
+
+async function createE2eeConfig(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const passwordKey = await derivePasswordKey(password, bytesToBase64(salt));
+  const newDataKey = await importAesKey(crypto.getRandomValues(new Uint8Array(32)), true);
+  const recovery = await generateRecoveryKey();
+  const recoveryKey = await importAesKey(recovery.raw, false);
+  const config = {
+    version: E2EE_VERSION,
+    salt: bytesToBase64(salt),
+    passwordVerifier: await encryptObject(passwordKey, { check: 'diary-e2ee-v1' }),
+    passwordWrappedKey: await wrapKey(newDataKey, passwordKey),
+    recoveryWrappedKey: await wrapKey(newDataKey, recoveryKey),
+    migrationDone: false
+  };
+  await saveSetting(E2EE_CONFIG_KEY, JSON.stringify(config));
+  return { config, dataKey: newDataKey, recoveryText: recovery.text };
+}
+
+async function loadE2eeConfig() {
+  const data = await sbGet('settings', `select=value&key=eq.${E2EE_CONFIG_KEY}`);
+  if (!data || data.length === 0 || !data[0].value) return null;
+  try {
+    const config = JSON.parse(data[0].value);
+    if (config.version !== E2EE_VERSION) throw new Error('不支持的加密版本');
+    return config;
+  } catch (e) {
+    console.error('读取加密配置失败:', e);
+    return null;
+  }
+}
+
+async function saveSetting(key, value) {
+  const patched = await sbPatch('settings', `key=eq.${encodeURIComponent(key)}`, { value });
+  if (patched && patched.length > 0) return;
+  await sbPost('settings', { key, value });
+}
+
+async function deleteSetting(key) {
+  try { await sbDelete('settings', `key=eq.${encodeURIComponent(key)}`); } catch (e) { /* 清理旧配置失败不影响主流程 */ }
+}
+
+async function saveSessionKey() {
+  if (!dataKey) return;
+  const raw = await crypto.subtle.exportKey('raw', dataKey);
+  sessionStorage.setItem(SESSION_KEY_KEY, JSON.stringify({
+    key: bytesToBase64(new Uint8Array(raw)),
+    time: Date.now()
+  }));
+}
+
+function clearLegacyAuthData() {
+  localStorage.removeItem('diary_auth');
+  localStorage.removeItem('diary_entries_cache_v1');
+}
+
+function showAuthError(msg) {
+  document.getElementById('authError').textContent = msg || '';
+}
+
+function renderAuthMode() {
+  const authNormal = document.getElementById('authNormal');
+  const authRecovery = document.getElementById('authRecovery');
+  const recoverySetup = document.getElementById('recoverySetup');
+  const authBtn = document.getElementById('authBtn');
+  const pwdConfirm = document.getElementById('pwdConfirmInput');
+
+  const mode = authMode === 'password' ? (hasE2eeConfig ? 'login' : 'setup') : authMode;
+
+  authNormal.style.display = 'none';
+  authRecovery.style.display = 'none';
+  recoverySetup.style.display = 'none';
+  authBtn.disabled = false;
+
+  if (mode === 'recovery') {
+    authRecovery.style.display = 'block';
+    document.getElementById('authTitle').textContent = '恢复密钥解锁';
+    document.getElementById('authSubtitle').textContent = '粘贴首次设置时保存的恢复密钥';
+    document.getElementById('authError').textContent = '';
+  } else if (mode === 'recoveryConfirm') {
+    recoverySetup.style.display = 'block';
+    document.getElementById('authTitle').textContent = '保存恢复密钥';
+    document.getElementById('authSubtitle').textContent = '这是忘记密码后唯一能重新解锁日记的方式';
+    document.getElementById('recoveryKeyText').value = recoveryTextForSetup;
+    document.getElementById('authError').textContent = '';
+  } else if (mode === 'resetPassword') {
+    authNormal.style.display = 'block';
+    pwdConfirm.style.display = 'block';
+    authBtn.textContent = '保存新密码';
+    document.getElementById('authTitle').textContent = '设置新密码';
+    document.getElementById('authSubtitle').textContent = '恢复密钥已验证，请设置一个新的访问密码';
+  } else if (mode === 'setup') {
+    authNormal.style.display = 'block';
+    pwdConfirm.style.display = 'block';
+    authBtn.textContent = '设置密码';
+    document.getElementById('authTitle').textContent = '设置访问密码';
+    document.getElementById('authSubtitle').textContent = '首次使用，请设置密码并保存自动生成的恢复密钥';
+  } else {
+    authNormal.style.display = 'block';
+    pwdConfirm.style.display = 'none';
+    authBtn.textContent = '解锁日记本';
     document.getElementById('authTitle').textContent = '输入密码';
     document.getElementById('authSubtitle').textContent = '请输入你的访问密码';
-    document.getElementById('authBtn').textContent = '解锁日记本';
-    document.getElementById('pwdConfirmInput').style.display = 'none';
-  } else {
-    document.getElementById('authTitle').textContent = '设置访问密码';
-    document.getElementById('authSubtitle').textContent = '首次使用，请设置一个密码保护你的日记';
-    document.getElementById('authBtn').textContent = '设置密码';
-    document.getElementById('pwdConfirmInput').style.display = 'block';
   }
+}
+
+function setAuthMode(mode) {
+  authMode = mode;
+  renderAuthMode();
+}
+
+function applyAuthState(hasPwd) {
+  hasE2eeConfig = hasPwd;
+  renderAuthMode();
 }
 
 async function checkIfSetup() {
-  const authBtn = document.getElementById('authBtn');
   try {
-    const data = await sbGet('settings', 'select=value&key=eq.master_password');
-    const hasPwd = data && data.length > 0 && data[0].value;
-    // 缓存密码状态，下次打开立即显示正确界面
-    localStorage.setItem('diary_has_pwd', hasPwd ? '1' : '0');
-    applyAuthState(hasPwd);
+    const config = await loadE2eeConfig();
+    hasE2eeConfig = !!config;
+    localStorage.setItem('diary_has_pwd', hasE2eeConfig ? '1' : '0');
   } catch (e) {
-    console.error('检查设置状态:', e);
-    // 查询失败时用本地缓存兜底，避免误显示"设置密码"
-    applyAuthState(localStorage.getItem('diary_has_pwd') === '1');
+    console.error('检查加密配置失败:', e);
+    hasE2eeConfig = localStorage.getItem('diary_has_pwd') === '1';
   }
-  authBtn.disabled = false;
+  renderAuthMode();
 }
 
 function showAuthPage() {
   document.getElementById('loadingPage').style.display = 'none';
   document.getElementById('mainApp').style.display = 'none';
-  const authPage = document.getElementById('authPage');
-  authPage.style.display = 'flex';
-  document.getElementById('authError').textContent = '';
+  document.getElementById('authPage').style.display = 'flex';
   document.getElementById('pwdInput').value = '';
   document.getElementById('pwdConfirmInput').value = '';
+  document.getElementById('recoveryInput').value = '';
+  showAuthError('');
+  pendingRecoverySetup = null;
+  recoveryTextForSetup = '';
 
-  // 先读本地缓存的密码状态立即渲染，避免闪烁到"设置访问密码"
   const cachedHasPwd = localStorage.getItem('diary_has_pwd');
-  if (cachedHasPwd === '1') {
-    applyAuthState(true);
-  } else if (cachedHasPwd === '0') {
-    applyAuthState(false);
-  } else {
-    // 没有缓存，显示中性状态，等查询结果
+  if (cachedHasPwd === null) {
     document.getElementById('authTitle').textContent = '正在检查...';
     document.getElementById('authSubtitle').textContent = '正在连接日记本';
     document.getElementById('authBtn').textContent = '连接中...';
     document.getElementById('authBtn').disabled = true;
-    document.getElementById('pwdConfirmInput').style.display = 'block';
+    document.getElementById('authNormal').style.display = 'block';
+    document.getElementById('authRecovery').style.display = 'none';
+    document.getElementById('recoverySetup').style.display = 'none';
+  } else {
+    hasE2eeConfig = cachedHasPwd === '1';
+    authMode = 'password';
+    renderAuthMode();
   }
-  // 先检查本地是否有12小时内的登录凭证
   checkAutoLogin();
 }
 
-// 自动登录：检查 localStorage 中是否有12小时内的凭证
 async function checkAutoLogin() {
   try {
-    const saved = localStorage.getItem('diary_auth');
+    const saved = sessionStorage.getItem(SESSION_KEY_KEY);
     if (saved) {
       const auth = JSON.parse(saved);
-      const now = Date.now();
-      // 12小时内有效
-      if (auth.hash && (now - auth.time) < 12 * 60 * 60 * 1000) {
+      if (auth.key && (Date.now() - auth.time) < 12 * 60 * 60 * 1000) {
+        dataKey = await importAesKey(base64ToBytes(auth.key), true);
         isLoggedIn = true;
+        ensureMigration().catch(e => console.error('自动迁移未完成:', e));
         showMainApp();
         return;
       }
     }
   } catch (e) {}
-  // 没有有效凭证，走正常登录流程
+  sessionStorage.removeItem(SESSION_KEY_KEY);
   checkIfSetup();
 }
 
-// 保存登录凭证到本地（12小时有效）
-function saveAuthToken(pwdHash) {
-  const auth = { hash: pwdHash, time: Date.now() };
-  localStorage.setItem('diary_auth', JSON.stringify(auth));
-}
-
 function showMainApp() {
+  isLoggedIn = true;
   document.getElementById('loadingPage').style.display = 'none';
   document.getElementById('authPage').style.display = 'none';
   document.getElementById('mainApp').style.display = 'block';
+  clearLegacyAuthData();
   initDiaryApp();
 }
 
-// 登录/注册按钮
+async function ensureMigration() {
+  const config = await loadE2eeConfig();
+  if (!config || config.migrationDone) return;
+  await migratePlaintextEntries();
+  config.migrationDone = true;
+  await saveSetting(E2EE_CONFIG_KEY, JSON.stringify(config));
+}
+
+async function unlockWithPassword(password) {
+  const config = await loadE2eeConfig();
+  if (!config) throw new Error('加密配置不存在，请重新初始化');
+  const passwordKey = await derivePasswordKey(password, config.salt);
+  let verifierOk = false;
+  try { await decryptObject(passwordKey, config.passwordVerifier); verifierOk = true; } catch (e) {}
+  if (!verifierOk) throw new Error('密码错误，请重试');
+  dataKey = await unwrapKey(config.passwordWrappedKey, passwordKey);
+  await saveSessionKey();
+  await ensureMigration();
+}
+
+async function unlockWithRecovery(text) {
+  const config = await loadE2eeConfig();
+  if (!config) throw new Error('加密配置不存在，请重新初始化');
+  const recoveryKey = await importRecoveryKey(text);
+  dataKey = await unwrapKey(config.recoveryWrappedKey, recoveryKey);
+  pendingRecoverySetup = { config };
+  setAuthMode('resetPassword');
+  showAuthError('恢复密钥有效，请设置新密码');
+}
+
+async function setupNewPassword(password) {
+  if (pendingRecoverySetup) {
+    const oldConfig = pendingRecoverySetup.config;
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const passwordKey = await derivePasswordKey(password, bytesToBase64(salt));
+    const nextConfig = {
+      ...oldConfig,
+      salt: bytesToBase64(salt),
+      passwordVerifier: await encryptObject(passwordKey, { check: 'diary-e2ee-v1' }),
+      passwordWrappedKey: await wrapKey(dataKey, passwordKey)
+    };
+    await saveSetting(E2EE_CONFIG_KEY, JSON.stringify(nextConfig));
+    pendingRecoverySetup = null;
+    hasE2eeConfig = true;
+    await saveSessionKey();
+    await ensureMigration();
+    return;
+  }
+
+  const setup = await createE2eeConfig(password);
+  dataKey = setup.dataKey;
+  recoveryTextForSetup = setup.recoveryText;
+  hasE2eeConfig = true;
+  localStorage.setItem('diary_has_pwd', '1');
+  await deleteSetting('master_password');
+  setAuthMode('recoveryConfirm');
+}
+
+async function finishSetupAndMigrate() {
+  await saveSessionKey();
+  await ensureMigration();
+  recoveryTextForSetup = '';
+  isLoggedIn = true;
+  showMainApp();
+}
+
 document.getElementById('authBtn').addEventListener('click', async () => {
   const pwd = document.getElementById('pwdInput').value;
+  const confirmPwd = document.getElementById('pwdConfirmInput').value;
   const authBtn = document.getElementById('authBtn');
-  const authError = document.getElementById('authError');
+  const isSetupMode = authMode === 'resetPassword' || (!hasE2eeConfig && authMode === 'password');
 
   if (!pwd || pwd.length < 4) {
-    authError.textContent = '密码至少需要4个字符';
+    showAuthError('密码至少需要4个字符');
+    return;
+  }
+  if (isSetupMode && pwd !== confirmPwd) {
+    showAuthError('两次密码不一致');
     return;
   }
 
   authBtn.disabled = true;
   authBtn.textContent = '处理中...';
-  authError.textContent = '';
+  showAuthError('');
 
   try {
-    const pwdHash = await sha256(pwd);
-
-    if (isFirstTimeSetup) {
-      const confirmPwd = document.getElementById('pwdConfirmInput').value;
-      if (pwd !== confirmPwd) {
-        authError.textContent = '两次密码不一致';
+    if (isSetupMode) {
+      await setupNewPassword(pwd);
+      if (authMode === 'recoveryConfirm') {
         authBtn.disabled = false;
         authBtn.textContent = '设置密码';
         return;
       }
-
-      // 保存密码哈希到 Supabase
-      await sbPost('settings', { key: 'master_password', value: pwdHash });
-      // 同步缓存密码状态
-      localStorage.setItem('diary_has_pwd', '1');
-
-      isLoggedIn = true;
-      saveAuthToken(pwdHash);
-      showToast('✅ 密码已设置，日记本已就绪', 'success');
       showMainApp();
     } else {
-      // 验证密码
-      const data = await sbGet('settings', 'select=value&key=eq.master_password');
-      if (data && data.length > 0 && data[0].value === pwdHash) {
-        isLoggedIn = true;
-        saveAuthToken(pwdHash);
-        showMainApp();
-      } else {
-        authError.textContent = '密码错误，请重试';
-        authBtn.disabled = false;
-        authBtn.textContent = '解锁日记本';
-      }
+      await unlockWithPassword(pwd);
+      isLoggedIn = true;
+      showMainApp();
     }
   } catch (err) {
     console.error('认证错误:', err);
-    authError.textContent = '网络错误，请稍后重试';
+    showAuthError(err.message || '网络错误，请稍后重试');
     authBtn.disabled = false;
-    authBtn.textContent = isFirstTimeSetup ? '设置密码' : '解锁日记本';
+    renderAuthMode();
   }
 });
 
-// 回车键提交
+document.getElementById('recoveryBtn').addEventListener('click', async () => {
+  const text = document.getElementById('recoveryInput').value;
+  const btn = document.getElementById('recoveryBtn');
+  if (!text.trim()) {
+    showAuthError('请粘贴恢复密钥');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '验证中...';
+  showAuthError('');
+  try {
+    await unlockWithRecovery(text);
+  } catch (err) {
+    console.error('恢复密钥错误:', err);
+    showAuthError(err.message || '恢复密钥无效');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '用恢复密钥解锁';
+  }
+});
+
+document.getElementById('useRecoveryBtn').addEventListener('click', () => setAuthMode('recovery'));
+document.getElementById('backToPwdBtn').addEventListener('click', () => setAuthMode('password'));
+
+document.getElementById('copyRecoveryBtn').addEventListener('click', async () => {
+  const text = document.getElementById('recoveryKeyText').value;
+  try {
+    await navigator.clipboard.writeText(text);
+    showAuthError('恢复密钥已复制，请妥善保存');
+  } catch (e) {
+    const el = document.getElementById('recoveryKeyText');
+    el.select();
+    document.execCommand('copy');
+    showAuthError('恢复密钥已复制，请妥善保存');
+  }
+});
+
+document.getElementById('confirmRecoveryBtn').addEventListener('click', async () => {
+  const btn = document.getElementById('confirmRecoveryBtn');
+  btn.disabled = true;
+  btn.textContent = '正在加密旧日记...';
+  showAuthError('');
+  try {
+    await finishSetupAndMigrate();
+  } catch (err) {
+    console.error('迁移失败:', err);
+    showAuthError('旧日记加密迁移失败，请检查网络后重试；恢复密钥仍然有效');
+    btn.disabled = false;
+    btn.textContent = '我已保存，开始加密并进入';
+  }
+});
+
 document.getElementById('pwdInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') document.getElementById('authBtn').click();
 });
 document.getElementById('pwdConfirmInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') document.getElementById('authBtn').click();
+});
+document.getElementById('recoveryInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') document.getElementById('recoveryBtn').click();
 });
 
 // ==================== 日记应用核心 ====================
@@ -850,41 +1182,73 @@ function initDiaryApp() {
 
   // 自动生成检查：登录后立即补漏一次（避免干等 60 秒），再进入每分钟轮询
   checkAutoGenerate();
-  setInterval(checkAutoGenerate, 60000);
+  if (!autoGenTimer) autoGenTimer = setInterval(checkAutoGenerate, 60000);
 
   renderTimeline();
-  updateGenButtonLabel();
-  checkAutoGenerate();
 }
 
-// ==================== 云数据库操作 ====================
+// ==================== 云数据库操作（端到端加密） ====================
+const ENTRIES_CACHE_KEY = 'diary_entries_cache_v2';
+
+function isEncryptedRow(row) {
+  return !!row && typeof row.text === 'string' && row.text.startsWith(ENC_PREFIX);
+}
+
+function entryToPayload(entry) {
+  return {
+    date: entry.date || getTodayStr(),
+    time: entry.time || '00:00',
+    text: entry.text || '',
+    mood: entry.mood || '😐',
+    images: entry.images || [],
+    audio: entry.audio || null,
+    type: entry.type || 'entry',
+    content: entry.content || '',
+    stats: entry.stats || null,
+    created_at: entry.created_at || null
+  };
+}
+
+async function encryptedRowFromEntry(entry) {
+  if (!dataKey) throw new Error('日记尚未解锁');
+  const payload = await encryptObject(dataKey, entryToPayload(entry));
+  return {
+    date: '1970-01-01',
+    time: '00:00',
+    mood: '',
+    text: payload,
+    images: [],
+    audio: null,
+    type: 'e2ee',
+    content: null,
+    stats: null,
+    created_at: ENC_CREATED_AT
+  };
+}
+
+async function decryptEntryRow(row) {
+  if (!isEncryptedRow(row)) return { ...row, encrypted: false };
+  const payload = await decryptObject(dataKey, row.text);
+  return { ...payload, id: row.id, encrypted: true };
+}
+
 async function cloudAddEntry(entry) {
-  const data = await sbPost('entries', entry);
-  return data[0].id;
+  const row = await encryptedRowFromEntry(entry);
+  const data = await sbPost('entries', row);
+  return data && data[0] ? data[0].id : entry.id;
 }
 
 async function cloudGetAllEntries() {
-  return await sbGet('entries', 'select=*&order=id.desc&limit=1000');
-}
-
-// ==================== 离线缓存（防止网络异常时误以为数据丢失） ====================
-const ENTRIES_CACHE_KEY = 'diary_entries_cache_v1';
-function saveEntriesCache(entries) {
-  try {
-    // 只缓存轻量字段，避免超出 localStorage 容量
-    const light = entries.map(e => ({ id: e.id, date: e.date, time: e.time, type: e.type, mood: e.mood, text: e.text }));
-    localStorage.setItem(ENTRIES_CACHE_KEY, JSON.stringify(light));
-  } catch (e) { /* 缓存失败不影响主流程 */ }
-}
-function loadEntriesCache() {
-  try {
-    const raw = localStorage.getItem(ENTRIES_CACHE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch (e) { return null; }
+  if (!dataKey) throw new Error('日记尚未解锁');
+  const rows = await sbGet('entries', 'select=*&order=id.desc&limit=2000');
+  const entries = [];
+  for (const row of rows) entries.push(await decryptEntryRow(row));
+  return entries.sort((a, b) => Number(b.id) - Number(a.id));
 }
 
 async function cloudGetEntriesByDate(dateStr) {
-  return await sbGet('entries', `select=*&date=eq.${encodeURIComponent(dateStr)}&order=id.asc&limit=500`);
+  const entries = await cloudGetAllEntries();
+  return entries.filter(e => e.date === dateStr).sort((a, b) => Number(a.id) - Number(b.id));
 }
 
 async function cloudDeleteEntry(entryId) {
@@ -892,7 +1256,43 @@ async function cloudDeleteEntry(entryId) {
 }
 
 async function cloudUpdateEntry(entryId, updates) {
-  await sbPatch('entries', `id=eq.${entryId}`, updates);
+  if (!dataKey) throw new Error('日记尚未解锁');
+  const rows = await sbGet('entries', `select=*&id=eq.${entryId}&limit=1`);
+  if (!rows || rows.length === 0) throw new Error('记录不存在');
+  const current = await decryptEntryRow(rows[0]);
+  const merged = { ...current, ...updates, id: entryId };
+  const row = await encryptedRowFromEntry(merged);
+  await sbPatch('entries', `id=eq.${entryId}`, row);
+}
+
+async function migratePlaintextEntries() {
+  const rows = await sbGet('entries', 'select=*&order=id.asc&limit=2000');
+  for (const row of rows) {
+    if (isEncryptedRow(row)) {
+      if (row.created_at && !String(row.created_at).startsWith('1970-01-01')) {
+        await cloudUpdateEntry(row.id, {});
+      }
+      continue;
+    }
+    await cloudUpdateEntry(row.id, {});
+  }
+}
+
+// ==================== 离线缓存（密文缓存，不保存明文） ====================
+async function saveEntriesCache(entries) {
+  try {
+    if (!dataKey) return;
+    const light = entries.map(e => ({ id: e.id, date: e.date, time: e.time, type: e.type, mood: e.mood, text: e.text }));
+    localStorage.setItem(ENTRIES_CACHE_KEY, await encryptObject(dataKey, light));
+  } catch (e) { /* 缓存失败不影响主流程 */ }
+}
+
+async function loadEntriesCache() {
+  try {
+    if (!dataKey) return null;
+    const raw = localStorage.getItem(ENTRIES_CACHE_KEY);
+    return raw ? await decryptObject(dataKey, raw) : null;
+  } catch (e) { return null; }
 }
 
 // ==================== 工具函数 ====================
@@ -1053,10 +1453,10 @@ async function renderTimeline() {
   let entries;
   try {
     entries = await cloudGetAllEntries();
-    saveEntriesCache(entries);
+    await saveEntriesCache(entries);
   } catch (e) {
     console.error('加载日记失败:', e);
-    const cache = loadEntriesCache();
+    const cache = await loadEntriesCache();
     if (cache && cache.length) {
       showToast('⚠️ 云端连接失败，正在显示本地缓存', 'error');
       entries = cache;
@@ -1223,10 +1623,10 @@ async function renderSummary() {
   let entries;
   try {
     entries = await cloudGetAllEntries();
-    saveEntriesCache(entries);
+    await saveEntriesCache(entries);
   } catch (e) {
     console.error('加载总结失败:', e);
-    const cache = loadEntriesCache();
+    const cache = await loadEntriesCache();
     if (cache && cache.length) {
       showToast('⚠️ 云端连接失败，正在显示本地缓存', 'error');
       entries = cache;
@@ -1499,8 +1899,10 @@ async function doGenerateSummary(dateStr, silent = false) {
 // ==================== 自动生成 ====================
 const AUTO_GEN_HOUR = 23, AUTO_GEN_MINUTE = 30;
 let autoGenChecked = false;
+let autoGenTimer = null;
 
 async function checkAutoGenerate() {
+  if (!isLoggedIn || !dataKey) return;
   const now = new Date();
   const today = getTodayStr();
   const h = now.getHours(), m = now.getMinutes();
