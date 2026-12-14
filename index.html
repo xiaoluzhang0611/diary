@@ -1414,6 +1414,17 @@ function renderAudioPreview() {
   });
 }
 
+// 把异常转成可展示的一行文本，避免只提示“请检查网络”
+function describeError(err) {
+  let msg = '';
+  if (err && err.message) msg = String(err.message);
+  else if (typeof err === 'string') msg = err;
+  else {
+    try { msg = JSON.stringify(err); } catch (_) { msg = String(err); }
+  }
+  return (msg || '未知错误').replace(/\s+/g, ' ').slice(0, 180);
+}
+
 // ==================== 提交记录 ====================
 async function submitEntry() {
   const text = entryText.value.trim();
@@ -1434,22 +1445,40 @@ async function submitEntry() {
     type: 'entry'
   };
 
+  console.log('提交日记：开始保存', {
+    id: entry.id,
+    date: entry.date,
+    imageCount: entry.images.length,
+    hasAudio: Boolean(entry.audio)
+  });
+
   try {
-    await cloudAddEntry(entry);
+    const savedId = await cloudAddEntry(entry);
+    console.log('提交日记：云端写入成功', { id: entry.id, savedId });
+
     // 重置
     entryText.value = ''; pendingImages = []; pendingAudio = null;
     currentMood = '😐'; currentDate = getTodayStr();
     targetDateInput.value = getTodayStr();
     targetDateInput.classList.remove('is-backdated');
-    submitBtn.textContent = '✏️ 记录'; submitBtn.disabled = false;
     moodTrigger.textContent = '😐';
     renderImagePreviews(); renderAudioPreview();
     entryText.style.height = 'auto';
-    showToast('✅ 记录已保存', 'success');
-    await refreshView();
   } catch (err) {
     console.error('保存失败:', err);
-    showToast('保存失败，请检查网络', 'error');
+    showToast('保存失败：' + describeError(err), 'error');
+    submitBtn.disabled = false;
+    submitBtn.textContent = currentDate !== getTodayStr() ? '✏️ 补记到 ' + currentDate : '✏️ 记录';
+    return;
+  }
+
+  try {
+    await refreshView();
+    showToast('✅ 记录已保存', 'success');
+  } catch (err) {
+    console.error('保存成功但刷新失败:', err);
+    showToast('✅ 已保存，但刷新失败：' + describeError(err), 'error');
+  } finally {
     submitBtn.disabled = false;
     submitBtn.textContent = currentDate !== getTodayStr() ? '✏️ 补记到 ' + currentDate : '✏️ 记录';
   }
