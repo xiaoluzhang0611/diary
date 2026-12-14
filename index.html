@@ -417,7 +417,11 @@ async function fetchWithRetry(url, options = {}, { retries = 3, timeoutMs = 1000
     try {
       const r = await fetch(url, { ...options, signal: ctrl.signal });
       clearTimeout(timer);
-      if (!r.ok) throw new Error('HTTP ' + r.status);
+      if (!r.ok) {
+        let detail = '';
+        try { detail = (await r.clone().text()).slice(0, 300); } catch (_) {}
+        throw new Error('HTTP ' + r.status + (detail ? ' ' + detail : ''));
+      }
       return r;
     } catch (e) {
       clearTimeout(timer);
@@ -1212,7 +1216,7 @@ function entryToPayload(entry) {
 async function encryptedRowFromEntry(entry) {
   if (!dataKey) throw new Error('日记尚未解锁');
   const payload = await encryptObject(dataKey, entryToPayload(entry));
-  return {
+  const row = {
     date: '1970-01-01',
     time: '00:00',
     mood: '',
@@ -1224,6 +1228,9 @@ async function encryptedRowFromEntry(entry) {
     stats: null,
     created_at: ENC_CREATED_AT
   };
+  // entries.id 无默认值，必须显式提供；否则新增 POST 会因 NOT NULL 约束被拒（400）
+  if (entry && entry.id !== undefined && entry.id !== null) row.id = entry.id;
+  return row;
 }
 
 async function decryptEntryRow(row) {
